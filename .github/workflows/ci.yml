@@ -1,0 +1,137 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-bridge:
+    name: Rust Bridge (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bridge
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        working-directory: bridge
+        run: cargo fmt --check
+
+      - name: Clippy
+        working-directory: bridge
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit & IPC tests
+        working-directory: bridge
+        run: cargo test --locked
+
+      - name: Release build
+        working-directory: bridge
+        run: cargo build --release --locked
+
+      - name: Smoke test binary CLI
+        working-directory: bridge
+        shell: bash
+        run: |
+          BIN="target/release/cdpbridge"
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            BIN="target/release/cdpbridge.exe"
+          fi
+          "$BIN" --version
+          "$BIN" --help
+
+  extension-tests:
+    name: Extension JS Tests & Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify JS syntax
+        run: |
+          while IFS= read -r -d '' file; do
+            node --check "$file"
+          done < <(find extension tests -type f \( -name '*.js' -o -name '*.mjs' \) -print0)
+
+      - name: Verify manifest & version consistency
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const manifest = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            const sw = fs.readFileSync("extension/background/service-worker.js", "utf8");
+            const cargo = fs.readFileSync("bridge/Cargo.toml", "utf8");
+            const codeVer = sw.match(/export const CODE_VERSION = "([^"]+)"/)?.[1];
+            const cargoVer = cargo.match(/^version = "([^"]+)"/m)?.[1];
+            if (!manifest.version || manifest.version !== codeVer || manifest.version !== cargoVer) {
+              throw new Error(`Version mismatch: manifest=${manifest.version}, CODE_VERSION=${codeVer}, Cargo.toml=${cargoVer}`);
+            }
+            const requiredFiles = [
+              ...Object.values(manifest.icons || {}),
+              ...Object.values(manifest.action?.default_icon || {}),
+              manifest.action?.default_popup,
+              manifest.background?.service_worker,
+              ...(manifest.sandbox?.pages || []),
+              ...(manifest.content_scripts || []).flatMap((cs) => cs.js || []),
+            ].filter(Boolean);
+            for (const rel of requiredFiles) {
+              const full = path.join("extension", rel);
+              if (!fs.existsSync(full)) {
+                throw new Error(`Manifest references missing file: ${full}`);
+              }
+            }
+            console.log(`Versions aligned at v${manifest.version} and all ${requiredFiles.length} manifest assets exist.`);
+          '
+
+      - name: Run extension unit tests
+        run: node --test tests/*.test.mjs
+
+  scripts-lint:
+    name: Install Scripts Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint scripts/install.sh
+        run: |
+          bash -n scripts/install.sh
+          shellcheck scripts/install.sh
+
+      - name: Validate scripts/install.ps1 syntax
+        run: |
+          pwsh -NoProfile -NonInteractive -Command '
+            $errors = $null
+            $tokens = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts/install.ps1"), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.Message }
+              exit 1
+            }
+            Write-Host "PowerShell syntax OK"
+          '

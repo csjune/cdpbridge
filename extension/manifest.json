@@ -1,0 +1,62 @@
+{
+  "manifest_version": 3,
+  "minimum_chrome_version": "116",
+  "name": "CdpBridge",
+  "version": "0.4.0",
+  "description": "High-speed live browser control bridge for MCP clients (non-freezing collapsed groups, fast DOM/fuzzy engine, full diagnostics & emulation, persistent sandbox REPL, sensitive domain blocklist, foreign iframe guard).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw8za1v8shYSN0E8ObTyoeFyGy3B3TzUVNiR0iVaOUcg57JvCbWhrKlZDyIUAL0VXXTXLdOW+1wyBUb2btqfPwyLkC6E7kk8MOMma/7LTDtLqI6m+gWgUK48bVs/MFq50EmRoT5EKzshwd8WiOiry5tZxD7OxxB5KdZ3fNnxU9sRBVr3sbrMxhO3BI4DeuyPmEn0G5YYqTBdYTx1MG4Yo2UxwmTIj4K4Awr7q02QZKL9/x2WAZbzkm6xzF6eQcSc0ozbbIWEDnDvaMG4APZVueGmpeu/+SRboe2WzwoQoD9N8LWR3lXjt2jgE5gtXrZAHUrJyFqjH3e3+l7ssUpyYpQIDAQAB",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "CdpBridge",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background/service-worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "debugger",
+    "tabs",
+    "tabGroups",
+    "scripting",
+    "webNavigation",
+    "offscreen",
+    "nativeMessaging",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "sandbox": {
+    "pages": [
+      "sandbox-repl.html"
+    ]
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none';",
+    "sandbox": "sandbox allow-scripts; default-src 'none'; script-src 'self' 'unsafe-eval'; worker-src blob:; connect-src 'none';"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "all_frames": true,
+      "run_at": "document_start",
+      "js": [
+        "content/dom-shared.js",
+        "content/dom-a11y.js",
+        "content/dom-selectors.js",
+        "content/dom-engine.js"
+      ]
+    }
+  ]
+}

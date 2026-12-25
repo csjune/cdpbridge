@@ -1,0 +1,189 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.4.0). Defaults to v<Cargo.toml version>."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Verify Release Tag & Versions
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve and validate version
+        id: meta
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("extension/manifest.json", "utf8"));
+            const sw = fs.readFileSync("extension/background/service-worker.js", "utf8");
+            const cargo = fs.readFileSync("bridge/Cargo.toml", "utf8");
+            const codeVer = sw.match(/export const CODE_VERSION = "([^"]+)"/)?.[1];
+            const cargoVer = cargo.match(/^version = "([^"]+)"/m)?.[1];
+            if (!manifest.version || manifest.version !== codeVer || manifest.version !== cargoVer) {
+              throw new Error(`Version mismatch: manifest=${manifest.version}, CODE_VERSION=${codeVer}, Cargo.toml=${cargoVer}`);
+            }
+            const refTag = process.env.GITHUB_REF_TYPE === "tag" ? process.env.GITHUB_REF_NAME : "";
+            const inputTag = (process.env.INPUT_TAG || "").trim();
+            const tag = refTag || inputTag || `v${cargoVer}`;
+            if (tag !== `v${cargoVer}`) {
+              throw new Error(`Release tag ${tag} does not match package version v${cargoVer}`);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\nversion=${cargoVer}\n`);
+            console.log(`Verified release ${tag}`);
+          '
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+
+  build-bridge:
+    name: Build (${{ matrix.asset_target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            rust_target: x86_64-unknown-linux-gnu
+            asset_target: linux-x86_64
+            archive: tar.gz
+          - os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            asset_target: linux-arm64
+            archive: tar.gz
+          - os: macos-latest
+            rust_target: aarch64-apple-darwin
+            asset_target: macos-arm64
+            archive: tar.gz
+          - os: macos-latest
+            rust_target: x86_64-apple-darwin
+            asset_target: macos-x86_64
+            archive: tar.gz
+          - os: windows-latest
+            rust_target: x86_64-pc-windows-msvc
+            asset_target: windows-x86_64
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: bridge
+          key: release-${{ matrix.rust_target }}
+
+      - name: Build release binary
+        working-directory: bridge
+        run: cargo build --release --locked --target ${{ matrix.rust_target }}
+
+      - name: Package Unix archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          OUT="dist/cdpbridge-${TAG}-${{ matrix.asset_target }}.tar.gz"
+          mkdir -p dist stage
+          cp "bridge/target/${{ matrix.rust_target }}/release/cdpbridge" stage/cdpbridge
+          cp LICENSE README.md README.ko.md skill/cdpbridge/SKILL.md stage/
+          chmod 0755 stage/cdpbridge
+          tar -C stage -czf "$OUT" .
+
+      - name: Package Windows archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.prepare.outputs.tag }}"
+          $out = "dist/cdpbridge-$tag-${{ matrix.asset_target }}.zip"
+          New-Item -ItemType Directory -Force -Path dist, stage | Out-Null
+          Copy-Item "bridge/target/${{ matrix.rust_target }}/release/cdpbridge.exe" stage/cdpbridge.exe
+          Copy-Item LICENSE, README.md, README.ko.md, skill/cdpbridge/SKILL.md stage/
+          Compress-Archive -Path stage/* -DestinationPath $out -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-${{ matrix.asset_target }}
+          path: dist/*
+
+  package-extension:
+    name: Package Chrome MV3 Extension
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run extension tests before packaging
+        run: node --test tests/*.test.mjs
+
+      - name: Build extension ZIP
+        run: |
+          TAG="${{ needs.prepare.outputs.tag }}"
+          mkdir -p dist
+          (cd extension && zip -rq "../dist/cdpbridge-extension-${TAG}.zip" .)
+          cp skill/cdpbridge/SKILL.md "dist/SKILL.md"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extension-bundle
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [prepare, build-bridge, package-extension]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          sha256sum cdpbridge-*.tar.gz cdpbridge-*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: CdpBridge ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: release-artifacts/*
+          body: |
+            ## Quick Install
+
+            **Linux / macOS:**
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/${{ needs.prepare.outputs.tag }}/scripts/install.sh | bash
+            ```
+
+            **Windows (PowerShell):**
+            ```powershell
+            irm https://raw.githubusercontent.com/${{ github.repository }}/${{ needs.prepare.outputs.tag }}/scripts/install.ps1 | iex
+            ```
+
+            Then open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted `extension` directory.
